@@ -172,7 +172,10 @@ edit_file() {
 	local path
 	if [ -n "$1" ]; then
 		path="$1"
-		grep -q "^$path|" "$DB" 2>/dev/null || { echo "Not tracked: $path"; return 1; }
+		grep -q "^$path|" "$DB" 2>/dev/null || {
+			echo "Not tracked: $path"
+			return 1
+		}
 	else
 		pick_file || return
 		[ -z "$SELECTED_PATH" ] && return
@@ -195,7 +198,10 @@ edit_file() {
 delete_file() {
 	if [ -n "$1" ]; then
 		local path="$1"
-		grep -q "^$path|" "$DB" 2>/dev/null || { echo "Not tracked: $path"; return 1; }
+		grep -q "^$path|" "$DB" 2>/dev/null || {
+			echo "Not tracked: $path"
+			return 1
+		}
 		grep -v "^$path|" "$DB" >"$DB.tmp" && mv "$DB.tmp" "$DB"
 		echo "Deleted $path from tracking"
 		return
@@ -300,7 +306,6 @@ list_paths() {
 	done <"$DB"
 }
 
-
 setup_shell_integration() {
 	local BASH_BLOCK='
 # fk shell integration
@@ -382,7 +387,10 @@ update() {
 	local version_path="/usr/local/bin/.version"
 
 	local remote_version
-	remote_version=$(curl -sSL "$base_url/.version") || { echo "Failed to fetch version info."; return 1; }
+	remote_version=$(curl -sfSL "$base_url/.version") || {
+		echo "Failed to fetch version info."
+		return 1
+	}
 
 	local local_version
 	local_version=$(cat "$version_path" 2>/dev/null)
@@ -397,7 +405,11 @@ update() {
 	for bin in fk fkg; do
 		local tmp
 		tmp=$(mktemp)
-		curl -sSL "$base_url/$bin" -o "$tmp" || { echo "Failed to download $bin."; rm -f "$tmp"; return 1; }
+		curl -sfSL "$base_url/$bin" -o "$tmp" || {
+			echo "Failed to download $bin."
+			rm -f "$tmp"
+			return 1
+		}
 		chmod +x "$tmp"
 		local dest="/usr/local/bin/$bin"
 		if [ -w "$(dirname "$dest")" ]; then
@@ -453,38 +465,44 @@ show_help() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-case "$1" in
---version)
-	VERSION_FILE="$(dirname "$(realpath "$0")")/.version"
-	if [ -f "$VERSION_FILE" ]; then
-		cat "$VERSION_FILE"
-	else
-		echo "Version file not found."
-	fi
-	;;
---add)
-	shift
-	add_file "$@"
-	;;
---edit) shift; edit_file "$1" ;;
---delete) shift; delete_file "$1" ;;
---list-paths) list_paths ;;
---update) update ;;
---help) show_help ;;
---setup-shell) setup_shell_integration ;;
---uninstall) uninstall ;;
---cat)
-	shift
-	cat_file "$1"
-	;;
-"")
-	list_files
-	;;
-*)
-	config_files=()
-	service_files=()
-	build_lists
-	handle_choice "$1" config_files[@] service_files[@]
-	;;
-esac
+	case "$1" in
+	--version)
+		VERSION_FILE="$(dirname "$(realpath "$0")")/.version"
+		if [ -f "$VERSION_FILE" ]; then
+			cat "$VERSION_FILE"
+		else
+			echo "Version file not found."
+		fi
+		;;
+	--add)
+		shift
+		add_file "$@"
+		;;
+	--edit)
+		shift
+		edit_file "$1"
+		;;
+	--delete)
+		shift
+		delete_file "$1"
+		;;
+	--list-paths) list_paths ;;
+	--update) update ;;
+	--help) show_help ;;
+	--setup-shell) setup_shell_integration ;;
+	--uninstall) uninstall ;;
+	--cat)
+		shift
+		cat_file "$1"
+		;;
+	"")
+		list_files
+		;;
+	*)
+		config_files=()
+		service_files=()
+		build_lists
+		handle_choice "$1" config_files[@] service_files[@]
+		;;
+	esac
 fi
