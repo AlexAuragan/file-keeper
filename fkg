@@ -7,11 +7,16 @@ CACHE_DIR="${FK_CACHE_DIR:-/cache/file_keeper}"
 format_notes() {
   local notes="$1"
   local hex
-  while [[ "$notes" =~ ^([^%]*)%([[:xdigit:]]{2})(.*)$ ]]; do
+  while [[ "$notes" =~ ^([^%]*)%(.*)$ ]]; do
     printf '%s' "${BASH_REMATCH[1]}"
-    hex="${BASH_REMATCH[2]}"
-    notes="${BASH_REMATCH[3]}"
-    printf '%b' "\\x$hex"
+    notes="${BASH_REMATCH[2]}"
+    if [[ "$notes" =~ ^([[:xdigit:]]{2})(.*)$ ]]; then
+      hex="${BASH_REMATCH[1]}"
+      notes="${BASH_REMATCH[2]}"
+      printf '%b' "\\x$hex"
+    else
+      printf '%%'
+    fi
   done
   printf '%s' "$notes"
 }
