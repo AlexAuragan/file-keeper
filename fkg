@@ -42,6 +42,88 @@ get_ct_ips() {
   printf '%s' "${ips:-Unknown}"
 }
 
+gather_ct() {
+  local ctid="$1" node="$2" target="$3" is_local="$4" cache_dir="$5" work_dir="$6"
+  local lxc_base="/var/lib/lxc"
+  echo "  CT $ctid:"
+
+  local status
+  if $is_local; then
+    status=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
+  else
+    status=$(ssh "$target" "pct status $ctid 2>/dev/null | awk '{print \$2}'" 2>/dev/null)
+  fi
+
+  local config ct_hostname ips tags notes
+  if $is_local; then
+    config=$(pct config "$ctid") || return 1
+  else
+    config=$(ssh -n "$target" "pct config $ctid") || return 1
+  fi
+  ct_hostname=$(printf '%s\n' "$config" | sed -n 's/^hostname: //p')
+  ips=$(get_ct_ips "$ctid" "$status" "$is_local" "$target" "$config")
+  tags=$(printf '%s\n' "$config" | sed -n 's/^tags: //p' | sed 's/;/, /g')
+  notes=$(printf '%s\n' "$config" | sed -n 's/^description: //p')
+  notes=$(format_notes "$notes")
+  printf '| %s | %s | %s | %s | %s |\n' "$ctid" "${ct_hostname:-Unknown}" "${status:-Unknown}" "$ips" "${tags:--}" >"$work_dir/$ctid.row" || return 1
+  if [[ -n "${notes//[[:space:]]/}" ]]; then
+    printf '\n## CT %s %s\n\n%s\n\n' "$ctid" "${ct_hostname:-Unknown}" "$notes" >"$work_dir/$ctid.notes" || return 1
+  fi
+
+  local ct_db_content=""
+  if $is_local; then
+    if [ "$status" = "running" ]; then
+      ct_db_content=$(pct exec "$ctid" -- cat /root/.file_keeper 2>/dev/null)
+    else
+      local ct_db="$lxc_base/$ctid/rootfs/root/.file_keeper"
+      [ -f "$ct_db" ] && ct_db_content=$(cat "$ct_db")
+    fi
+  else
+    if [ "$status" = "running" ]; then
+      ct_db_content=$(ssh "$target" "pct exec $ctid -- cat /root/.file_keeper 2>/dev/null" 2>/dev/null)
+    else
+      ct_db_content=$(ssh "$target" "cat $lxc_base/$ctid/rootfs/root/.file_keeper 2>/dev/null" 2>/dev/null)
+    fi
+  fi
+
+  if [ -z "$ct_db_content" ]; then
+    echo "    skipped (fk not installed or no files tracked)"
+    return 0
+  fi
+
+  local dest="$cache_dir/CT$ctid"
+
+  while IFS= read -r line; do
+    local path="${line%%|*}"
+    [ -z "$path" ] && continue
+    local dest_file="$dest$path"
+    mkdir -p "$(dirname "$dest_file")"
+
+    local ok=false
+    if $is_local; then
+      if [ "$status" = "running" ]; then
+        pct exec "$ctid" -- cat "$path" >"$dest_file" 2>/dev/null && ok=true
+      else
+        cp "$lxc_base/$ctid/rootfs$path" "$dest_file" 2>/dev/null && ok=true
+      fi
+    else
+      if [ "$status" = "running" ]; then
+        ssh -n "$target" "pct exec $ctid -- cat $path" >"$dest_file" 2>/dev/null && ok=true
+      else
+        ssh -n "$target" "cat $lxc_base/$ctid/rootfs$path" >"$dest_file" 2>/dev/null && ok=true
+      fi
+    fi
+
+    if $ok && [ -s "$dest_file" ]; then
+      echo "    $path"
+    else
+      rm -f "$dest_file"
+      echo "    $path (failed)"
+    fi
+  done <<<"$ct_db_content"
+  return 0
+}
+
 gather_node() {
   local node="$1"         # display name, used for folder and local check
   local target="${2:-$1}" # SSH target (IP or hostname)
@@ -70,85 +152,34 @@ gather_node() {
   printf '# Proxmox - %s\n\n| CT ID | Hostname | Status | IP address | Tags |\n| --- | --- | --- | --- | --- |\n' "$node" >"$readme"
   [ -z "$ct_ids" ] && echo "  No containers found."
 
+  local work_dir
+  work_dir=$(mktemp -d "$cache_dir/.gather.XXXXXX") || { rm -f "$readme"; return 1; }
+  local jobs="${FK_JOBS:-5}" ctid pid failed=0
+  local pids=()
   for ctid in $ct_ids; do
-    echo "  CT $ctid:"
-
-    local status
-    if $is_local; then
-      status=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
-    else
-      status=$(ssh "$target" "pct status $ctid 2>/dev/null | awk '{print \$2}'" 2>/dev/null)
+    gather_ct "$ctid" "$node" "$target" "$is_local" "$cache_dir" "$work_dir" >"$work_dir/$ctid.log" 2>&1 &
+    pids+=("$!")
+    if (( ${#pids[@]} >= jobs )); then
+      wait "${pids[0]}" || failed=1
+      pids=("${pids[@]:1}")
     fi
-
-    local config ct_hostname ips tags notes
-    if $is_local; then
-      config=$(pct config "$ctid") || { rm -f "$readme"; return 1; }
-    else
-      config=$(ssh -n "$target" "pct config $ctid") || { rm -f "$readme"; return 1; }
-    fi
-    ct_hostname=$(printf '%s\n' "$config" | sed -n 's/^hostname: //p')
-    ips=$(get_ct_ips "$ctid" "$status" "$is_local" "$target" "$config")
-    tags=$(printf '%s\n' "$config" | sed -n 's/^tags: //p' | sed 's/;/, /g')
-    notes=$(printf '%s\n' "$config" | sed -n 's/^description: //p')
-    notes=$(format_notes "$notes")
-    printf '| %s | %s | %s | %s | %s |\n' "$ctid" "${ct_hostname:-Unknown}" "${status:-Unknown}" "$ips" "${tags:--}" >>"$readme"
-    if [[ -n "${notes//[[:space:]]/}" ]]; then
-      notes_content+=$(printf '\n## CT %s %s\n\n%s' "$ctid" "${ct_hostname:-Unknown}" "$notes")
-      notes_content+=$'\n\n'
-    fi
-
-    local ct_db_content=""
-    if $is_local; then
-      if [ "$status" = "running" ]; then
-        ct_db_content=$(pct exec "$ctid" -- cat /root/.file_keeper 2>/dev/null)
-      else
-        local ct_db="$lxc_base/$ctid/rootfs/root/.file_keeper"
-        [ -f "$ct_db" ] && ct_db_content=$(cat "$ct_db")
-      fi
-    else
-      if [ "$status" = "running" ]; then
-        ct_db_content=$(ssh "$target" "pct exec $ctid -- cat /root/.file_keeper 2>/dev/null" 2>/dev/null)
-      else
-        ct_db_content=$(ssh "$target" "cat $lxc_base/$ctid/rootfs/root/.file_keeper 2>/dev/null" 2>/dev/null)
-      fi
-    fi
-
-    if [ -z "$ct_db_content" ]; then
-      echo "    skipped (fk not installed or no files tracked)"
-      continue
-    fi
-
-    local dest="$cache_dir/CT$ctid"
-
-    while IFS= read -r line; do
-      local path="${line%%|*}"
-      [ -z "$path" ] && continue
-      local dest_file="$dest$path"
-      mkdir -p "$(dirname "$dest_file")"
-
-      local ok=false
-      if $is_local; then
-        if [ "$status" = "running" ]; then
-          pct exec "$ctid" -- cat "$path" >"$dest_file" 2>/dev/null && ok=true
-        else
-          cp "$lxc_base/$ctid/rootfs$path" "$dest_file" 2>/dev/null && ok=true
-        fi
-      else
-        if [ "$status" = "running" ]; then
-          ssh -n "$target" "pct exec $ctid -- cat $path" >"$dest_file" 2>/dev/null && ok=true
-        else
-          ssh -n "$target" "cat $lxc_base/$ctid/rootfs$path" >"$dest_file" 2>/dev/null && ok=true
-        fi
-      fi
-
-      if $ok && [ -s "$dest_file" ]; then
-        echo "    $path"
-      else
-        rm -f "$dest_file"
-        echo "    $path (failed)"
-      fi
-    done <<<"$ct_db_content"
   done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+  done
+  for ctid in $ct_ids; do
+    printf '[%s] ' "$node"
+    cat "$work_dir/$ctid.log"
+    cat "$work_dir/$ctid.row" >>"$readme" || failed=1
+    if [ -f "$work_dir/$ctid.notes" ]; then
+      notes_content+="$(cat "$work_dir/$ctid.notes")"$'\n\n'
+    fi
+  done
+  rm -rf "$work_dir"
+  if (( failed )); then
+    rm -f "$readme"
+    return 1
+  fi
   if [ -n "$notes_content" ]; then
     printf '\n# Notes\n%s' "$notes_content" >>"$readme"
   fi
@@ -222,9 +253,23 @@ gather_proxmox() {
     return 1
   fi
 
+  local jobs="${FK_JOBS:-5}"
+  if [[ ! "$jobs" =~ ^[1-9][0-9]{0,3}$ ]]; then
+    echo "FK_JOBS must be a positive integer (1-9999)." >&2
+    return 1
+  fi
+  local pids=() i pid failed=0
+  local -A seen=()
   for i in "${!names[@]}"; do
-    gather_node "${names[$i]}" "${targets[$i]}"
+    [[ -n "${seen[names[$i]]:-}" ]] && continue
+    seen["${names[$i]}"]=1
+    gather_node "${names[$i]}" "${targets[$i]}" &
+    pids+=("$!")
   done
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+  done
+  return "$failed"
 }
 
 git_init() {
