@@ -3,6 +3,45 @@
 NODES_FILE="${FK_NODES_FILE:-$HOME/.fkg_nodes}"
 CACHE_DIR="${FK_CACHE_DIR:-/cache/file_keeper}"
 
+# Decode percent escapes without interpreting literal backslashes in notes.
+format_notes() {
+  local notes="$1"
+  local hex
+  while [[ "$notes" =~ ^([^%]*)%(.*)$ ]]; do
+    printf '%s' "${BASH_REMATCH[1]}"
+    notes="${BASH_REMATCH[2]}"
+    if [[ "$notes" =~ ^([[:xdigit:]]{2})(.*)$ ]]; then
+      hex="${BASH_REMATCH[1]}"
+      notes="${BASH_REMATCH[2]}"
+      printf '%b' "\\x$hex"
+    else
+      printf '%%'
+    fi
+  done
+  printf '%s' "$notes"
+}
+
+get_ct_ips() {
+  local ctid="$1" status="$2" is_local="$3" target="$4" config="$5"
+  local ips=""
+  if [ "$status" = "running" ]; then
+    if $is_local; then
+      ips=$(pct exec "$ctid" -- ip -o -4 addr show scope global)
+    else
+      ips=$(ssh -n "$target" "pct exec $ctid -- ip -o -4 addr show scope global")
+    fi
+    ips=$(printf '%s\n' "$ips" | awk '{print $4}' | cut -d/ -f1 | sort -u | paste -sd ',' -)
+  fi
+  if [ -z "$ips" ]; then
+    ips=$(printf '%s\n' "$config" | awk -F '[, ]+' '/^net[0-9]+:/ {
+      for (i=1; i<=NF; i++) if ($i ~ /^ip=/) {
+        sub(/^ip=/,"",$i); sub(/\/.*/,"",$i); print $i
+      }
+    }' | sort -u | paste -sd ',' -)
+  fi
+  printf '%s' "${ips:-Unknown}"
+}
+
 gather_node() {
   local node="$1"         # display name, used for folder and local check
   local target="${2:-$1}" # SSH target (IP or hostname)
@@ -19,15 +58,17 @@ gather_node() {
       echo "  Error: pct not found. This command must run on a Proxmox host."
       return 1
     fi
-    ct_ids=$(pct list 2>/dev/null | awk 'NR>1 {print $1}')
+    ct_ids=$(pct list) || return 1
   else
-    ct_ids=$(ssh "$target" "pct list 2>/dev/null | awk 'NR>1 {print \$1}'" 2>/dev/null)
+    ct_ids=$(ssh -n "$target" "pct list") || return 1
   fi
 
-  if [ -z "$ct_ids" ]; then
-    echo "  No containers found."
-    return 1
-  fi
+  ct_ids=$(printf '%s\n' "$ct_ids" | awk 'NR>1 {print $1}' | sort -n)
+  mkdir -p "$cache_dir" || return 1
+  local readme notes_content=""
+  readme=$(mktemp "$cache_dir/.README.XXXXXX") || return 1
+  printf '# Proxmox - %s\n\n| CT ID | Hostname | Status | IP address | Tags |\n| --- | --- | --- | --- | --- |\n' "$node" >"$readme"
+  [ -z "$ct_ids" ] && echo "  No containers found."
 
   for ctid in $ct_ids; do
     echo "  CT $ctid:"
@@ -37,6 +78,23 @@ gather_node() {
       status=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
     else
       status=$(ssh "$target" "pct status $ctid 2>/dev/null | awk '{print \$2}'" 2>/dev/null)
+    fi
+
+    local config ct_hostname ips tags notes
+    if $is_local; then
+      config=$(pct config "$ctid") || { rm -f "$readme"; return 1; }
+    else
+      config=$(ssh -n "$target" "pct config $ctid") || { rm -f "$readme"; return 1; }
+    fi
+    ct_hostname=$(printf '%s\n' "$config" | sed -n 's/^hostname: //p')
+    ips=$(get_ct_ips "$ctid" "$status" "$is_local" "$target" "$config")
+    tags=$(printf '%s\n' "$config" | sed -n 's/^tags: //p' | sed 's/;/, /g')
+    notes=$(printf '%s\n' "$config" | sed -n 's/^description: //p')
+    notes=$(format_notes "$notes")
+    printf '| %s | %s | %s | %s | %s |\n' "$ctid" "${ct_hostname:-Unknown}" "${status:-Unknown}" "$ips" "${tags:--}" >>"$readme"
+    if [[ -n "${notes//[[:space:]]/}" ]]; then
+      notes_content+=$(printf '\n## CT %s %s\n\n%s' "$ctid" "${ct_hostname:-Unknown}" "$notes")
+      notes_content+=$'\n\n'
     fi
 
     local ct_db_content=""
@@ -91,6 +149,10 @@ gather_node() {
       fi
     done <<<"$ct_db_content"
   done
+  if [ -n "$notes_content" ]; then
+    printf '\n# Notes\n%s' "$notes_content" >>"$readme"
+  fi
+  mv "$readme" "$cache_dir/README.md"
 }
 
 lookup_target() {
